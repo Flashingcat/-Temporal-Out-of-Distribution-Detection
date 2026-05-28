@@ -1,4 +1,4 @@
-﻿import json
+import json
 import copy
 import math
 import random,argparse
@@ -34,7 +34,6 @@ from method import (
     TemporaMethod,
     TemporaEBOMethod,
     TimePlusMethod,
-    TemporalGRAMMethod,
 )
 
 TEMPORAL_METRICS = [
@@ -431,21 +430,6 @@ def fit_ood_method(method, stage2_model, stage2_train_x, stage2_train_y, train_l
     return method
 
 
-def build_tempgram_ablation_scores(extra):
-    id_cls = np.asarray(extra["id_cls"], dtype=np.float32)
-    id_gram = np.asarray(extra["id_gram"], dtype=np.float32)
-    id_temp = np.asarray(extra["id_temp"], dtype=np.float32)
-
-    return {
-        "TempGRAM-ablate:-id_cls": -id_cls,
-        "TempGRAM-ablate:-id_gram": -id_gram,
-        "TempGRAM-ablate:-id_temp": -id_temp,
-        "TempGRAM-ablate:-id_cls-id_gram": -id_cls - id_gram,
-        "TempGRAM-ablate:-id_cls-id_temp": -id_cls - id_temp,
-        "TempGRAM-ablate:-id_gram-id_temp": -id_gram - id_temp,
-    }
-
-
 def evaluate_subject(
     subject_id: int,
     base_model: str,
@@ -547,7 +531,7 @@ def evaluate_subject(
     time_plus_methods = [TimePlusMethod(copy.deepcopy(m), history=3) for m in baseline_methods]
     base_methods = baseline_methods + time_plus_methods
     for metric in TEMPORAL_METRICS:
-        m = TemporalGRAMMethod(temp_metric=metric)
+        m = TemporalDensityMethod(temp_metric=metric)
         m.name = f"{m.name}@{metric}"
         base_methods.append(m)
     # for metric in TEMPORAL_METRICS:
@@ -578,7 +562,6 @@ def evaluate_subject(
 
         stage2_pred_map = {}
         stage2_score_map = {}
-        tempgram_ablation_score_maps = {}
 
         for run in test_runs:
             # output = method.predict(stage2_model, run.features, run.state_labels, device, config.batch_size)
@@ -587,9 +570,10 @@ def evaluate_subject(
             stage2_pred_map[run.run_name] = output.pred
             stage2_score_map[run.run_name] = output.ood_score
             scores = output.ood_score
-            if method.name == 'TempGRAM@second_order_l2':
-                for ablation_name, ablation_scores in build_tempgram_ablation_scores(output.extra).items():
-                    tempgram_ablation_score_maps.setdefault(ablation_name, {})[run.run_name] = ablation_scores
+            if method.name == 'TempDens@second_order_l2':
+                id_cls = output.extra['id_cls']
+                id_dens = output.extra['id_dens']
+                id_temp = output.extra['id_temp']
             labels = run.ood_labels
 
             mean_ood = scores[labels == 1].mean() if np.any(labels == 1) else float("nan")
@@ -647,31 +631,6 @@ def evaluate_subject(
             "window_metrics": window_metrics,
             "event_metrics": event_metrics,
         }
-
-        for ablation_name, ablation_score_map in tempgram_ablation_score_maps.items():
-            ablation_window_metrics = aggregate_window_metrics(
-                test_runs,
-                stage1_pred_map,
-                stage2_pred_map,
-                ablation_score_map,
-                0.135,
-            )
-            ablation_event_metrics = evaluate_threshold(test_runs, stage1_pred_map, ablation_score_map, 0.135, config)
-            results.append(
-                {
-                    "subject": subject_id,
-                    "backbone": base_model,
-                    "method": ablation_name,
-                    **ablation_window_metrics,
-                    **ablation_event_metrics,
-                    "tau": 0.135,
-                }
-            )
-            per_method_outputs[ablation_name] = {
-                "threshold": 0.135,
-                "window_metrics": ablation_window_metrics,
-                "event_metrics": ablation_event_metrics,
-            }
     # print('results',results)
     # print('per_method_outputs',per_method_outputs)
     # exit(1)
@@ -798,21 +757,11 @@ def main():
     result_df = pd.DataFrame(all_results)
     metric_columns = ["id_cls_acc", "id_vs_ood_auroc", "fpr95"]
     summary_df = result_df.groupby(["backbone", "method"], as_index=False)[metric_columns].mean()
-    tempgram_ablation_df = result_df[
-        result_df["method"].eq("TempGRAM@second_order_l2")
-        | result_df["method"].str.startswith("TempGRAM-ablate:", na=False)
-    ][["subject", "backbone", "method", "id_vs_ood_auroc", "fpr95"]].copy()
-    tempgram_ablation_summary_df = tempgram_ablation_df.groupby(
-        ["backbone", "method"],
-        as_index=False,
-    )[["id_vs_ood_auroc", "fpr95"]].mean()
     temporal_auroc_df = build_temporal_auroc_table(summary_df)
     subject_table_df = build_subject_metric_table(result_df)
 
     subject_table_df.to_csv(results_root / f"{args.log}_bnci2014001_subject_results.csv", index=False)
     summary_df.to_csv(results_root / f"{args.log}_bnci2014001_summary.csv", index=False)
-    tempgram_ablation_df.to_csv(results_root / f"{args.log}_bnci2014001_tempgram_ablation_auroc.csv", index=False)
-    tempgram_ablation_summary_df.to_csv(results_root / f"{args.log}_bnci2014001_tempgram_ablation_summary.csv", index=False)
     temporal_auroc_df.to_csv(results_root / f"{args.log}_bnci2014001_temporal_auroc_matrix.csv", index=False)
     (results_root / "bnci2014001_details.json").write_text(json.dumps(detailed, indent=2), encoding="utf-8")
 
@@ -834,16 +783,10 @@ def main():
         "",
         temporal_auroc_df.to_string(index=False),
         "",
-        "## TempGRAM Ablation AUROC",
-        "",
-        tempgram_ablation_summary_df.to_string(index=False),
-        "",
         "## Output Files",
         "",
         "- `results/bnci2014001_subject_results.csv`",
         "- `results/bnci2014001_summary.csv`",
-        "- `results/bnci2014001_tempgram_ablation_auroc.csv`",
-        "- `results/bnci2014001_tempgram_ablation_summary.csv`",
         "- `results/bnci2014001_temporal_auroc_matrix.csv`",
         "- `results/bnci2014001_details.json`",
     ]
