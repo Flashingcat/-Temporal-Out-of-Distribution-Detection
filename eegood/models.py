@@ -6,6 +6,14 @@ from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 from tqdm import tqdm
 
+from eegood.classifiers import (
+    ConformerClassifier,
+    DeepCNNClassifier,
+    DeformerClassifier,
+    EEGNetClassifier,
+    ShallowConvNetClassifier,
+)
+
 
 @dataclass
 class WindowStandardizer:
@@ -22,125 +30,6 @@ class WindowStandardizer:
 
     def transform(self, x: np.ndarray) -> np.ndarray:
         return ((x.astype(np.float32) - self.mean_) / self.std_).astype(np.float32)
-
-
-class EEGNetClassifier(nn.Module):
-
-    def __init__(self,
-                 num_classes: int,
-                 chans: int,
-                 samples: int,
-                 kernLenght: int,
-                 F1: int,
-                 D: int,
-                 F2: int,
-                 dropoutRate:  float,
-                 norm_rate: float):
-        super(EEGNetClassifier, self).__init__()
-
-        self.n_classes = num_classes
-        self.Chans = chans
-        self.Samples = samples
-        self.kernLenght = kernLenght
-        self.F1 = F1
-        self.D = D
-        self.F2 = F2
-        self.dropoutRate = dropoutRate
-        self.norm_rate = norm_rate
-
-        self.block1 = nn.Sequential(
-            nn.ZeroPad2d((self.kernLenght // 2 - 1,
-                          self.kernLenght - self.kernLenght // 2, 0,
-                          0)),  # left, right, up, bottom
-            nn.Conv2d(in_channels=1,
-                      out_channels=self.F1,
-                      kernel_size=(1, self.kernLenght),
-                      stride=1,
-                      bias=False),
-            nn.BatchNorm2d(num_features=self.F1),
-            # DepthwiseConv2d
-            nn.Conv2d(in_channels=self.F1,
-                      out_channels=self.F1 * self.D,
-                      kernel_size=(self.Chans, 1),
-                      groups=self.F1,
-                      bias=False),
-            nn.BatchNorm2d(num_features=self.F1 * self.D),
-            nn.ELU(),
-            nn.AvgPool2d((1, 4)),
-            nn.Dropout(p=self.dropoutRate))
-
-        self.block2 = nn.Sequential(
-            nn.ZeroPad2d((7, 8, 0, 0)),
-            # SeparableConv2d
-            nn.Conv2d(in_channels=self.F1 * self.D,
-                      out_channels=self.F1 * self.D,
-                      kernel_size=(1, 16),
-                      stride=1,
-                      groups=self.F1 * self.D,
-                      bias=False),
-            nn.Conv2d(in_channels=self.F1 * self.D,
-                      out_channels=self.F2,
-                      kernel_size=(1, 1),
-                      stride=1,
-                      bias=False),
-            nn.BatchNorm2d(num_features=self.F2),
-            nn.ELU(),
-            nn.AvgPool2d((1, 8)),
-            nn.Dropout(self.dropoutRate))
-        
-        self.classifier_block = nn.Sequential(
-            nn.Linear(in_features=self.F2 * (self.Samples // (4 * 8)),
-                    out_features=self.n_classes,
-                    bias=True))
-
-
-    def forward(self, x: torch.Tensor, return_features: bool = False):
-        if x.dim() == 3:
-            x = x.unsqueeze(1)   # [B, C, T] -> [B, 1, C, T]
-
-        output = self.block1(x)
-        output = self.block2(output)
-        features = output.reshape(output.size(0), -1)
-        logits = self.classifier_block(features)
-        if return_features:
-            return logits, features
-        return logits
-
-
-class ShallowConvNetClassifier(nn.Module):
-    def __init__(self, num_classes: int, chans: int, samples: int):
-        super().__init__()
-        self.layer1 = nn.Sequential(
-            nn.Conv2d(1, 32, kernel_size=(1, 65), stride=1, padding="same"),
-            nn.BatchNorm2d(32, momentum=0.1, affine=True, eps=1e-5),
-            nn.Conv2d(32, 64, kernel_size=(chans, 1), padding="valid", groups=32),
-            nn.BatchNorm2d(64, momentum=0.1, affine=True, eps=1e-5),
-        )
-        self.dropout = nn.Dropout(0.5)
-        with torch.no_grad():
-            dummy = torch.zeros(1, chans, samples)
-            feat_dim = self._forward_features(dummy).shape[1]
-        self.projector = nn.Sequential(
-            nn.Linear(feat_dim, 256),
-            nn.ELU(),
-            nn.Dropout(0.5),
-        )
-        self.classifier = nn.Linear(256, num_classes)
-
-    def _forward_features(self, x):
-        x = self.layer1(x.unsqueeze(1))
-        x = torch.square(x)
-        x = torch.nn.functional.avg_pool2d(x, (1, 35), (1, 7))
-        x = torch.log(torch.clamp(x, min=1e-6))
-        x = self.dropout(x)
-        return x.flatten(1)
-
-    def forward(self, x, return_features: bool = False):
-        features = self.projector(self._forward_features(x))
-        logits = self.classifier(features)
-        if return_features:
-            return logits, features
-        return logits
 
 
 @dataclass
@@ -171,6 +60,12 @@ def build_model(
         ).to(device)
     if model_name == "shallowconvnet":
         return ShallowConvNetClassifier(num_classes, chans, samples).to(device)
+    if model_name in {"deepcnn", "deepconvnet"}:
+        return DeepCNNClassifier(num_classes, chans, samples).to(device)
+    if model_name == "conformer":
+        return ConformerClassifier(num_classes, chans, samples).to(device)
+    if model_name == "deformer":
+        return DeformerClassifier(num_classes, chans, samples).to(device)
     raise ValueError(f"Unsupported model {model_name}")
 
 
